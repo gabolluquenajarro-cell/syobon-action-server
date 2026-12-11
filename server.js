@@ -232,13 +232,24 @@ app.get("/api/levels/:id", (req, res) => {
 });
 
 app.post("/api/levels", (req, res) => {
-  const { name, author, data } = req.body || {};
+  const { name, author, data, instances } = req.body || {};
   if (typeof name !== "string" || !name.trim() || name.trim().length > 26) {
     return res.status(400).json({ error: "Invalid level name (1-26 characters)." });
   }
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
+  const parsedData = typeof data === "string" ? (() => {
+    try { return JSON.parse(data); } catch (_e) { return null; }
+  })() : data;
+  if (!parsedData || typeof parsedData !== "object" || Array.isArray(parsedData)) {
     return res.status(400).json({ error: "Missing level data." });
   }
+  const normalizedData = {
+    ...parsedData,
+    instances: Array.isArray(parsedData.instances)
+      ? parsedData.instances
+      : Array.isArray(instances)
+        ? instances
+        : []
+  };
 
   const levels = readLevels();
   const level = {
@@ -246,7 +257,7 @@ app.post("/api/levels", (req, res) => {
     name: name.trim(),
     author: typeof author === "string" && author.trim() ? author.trim().slice(0, 30) : "Player",
     createdAt: new Date().toISOString(),
-    data
+    data: normalizedData
   };
   levels.unshift(level);
   writeLevels(levels);
