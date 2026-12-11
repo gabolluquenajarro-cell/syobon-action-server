@@ -147,6 +147,7 @@ app.post("/api/rooms/:code/leave", (req, res) => {
   res.json({ ok: true });
 });
 
+// Cada cliente envía su estado y recibe el de toda la sala (polling HTTP).
 app.post("/api/rooms/:code/sync", (req, res) => {
   const room = rooms.get(String(req.params.code).toUpperCase());
   if (!room) return res.status(404).json({ error: "Room not found" });
@@ -187,6 +188,7 @@ app.post("/api/rooms/:code/start", (req, res) => {
   res.json({ ok: true, room: snapshot(room) });
 });
 
+// Cualquier jugador que llega a la meta termina la partida y todos vuelven al lobby.
 app.post("/api/rooms/:code/finish", (req, res) => {
   const room = rooms.get(String(req.params.code).toUpperCase());
   if (!room) return res.status(404).json({ error: "Room not found" });
@@ -232,23 +234,91 @@ app.get("/api/levels/:id", (req, res) => {
 });
 
 app.post("/api/levels", (req, res) => {
-  const { name, author, data, instances } = req.body || {};
+  const body = req.body || {};
+  const { name, author } = body;
+
   if (typeof name !== "string" || !name.trim() || name.trim().length > 26) {
     return res.status(400).json({ error: "Invalid level name (1-26 characters)." });
   }
-  const parsedData = typeof data === "string" ? (() => {
-    try { return JSON.parse(data); } catch (_e) { return null; }
-  })() : data;
+
+  // GameMaker normalmente manda `data` como objeto. Aceptamos también JSON
+  // serializado como texto para mantener compatibilidad con clientes antiguos.
+  let parsedData = body.data;
+  if (typeof parsedData === "string") {
+    try {
+      parsedData = JSON.parse(parsedData);
+    } catch (_error) {
+      return res.status(400).json({ error: "Level data is not valid JSON." });
+    }
+  }
+
   if (!parsedData || typeof parsedData !== "object" || Array.isArray(parsedData)) {
     return res.status(400).json({ error: "Missing level data." });
   }
+
+  // El formato actual usa data.instances. El campo superior `instances` queda
+  // como alternativa de compatibilidad, pero nunca convertimos datos ausentes
+  // en un array vacío que luego se guarde silenciosamente.
+  let savedInstances = Array.isArray(parsedData.instances)
+    ? parsedData.instances
+    : (Array.isArray(body.instances) ? body.instances : null);
+
+  if (!savedInstances || savedInstances.length === 0) {
+    console.warn("[levels] rejected empty level", {
+      name: name.trim(),
+      hasDataInstances: Array.isArray(parsedData.instances),
+      topLevelInstances: Array.isArray(body.instances) ? body.instances.length : null
+    });
+    return res.status(422).json({
+      error: "This level arrived with 0 saved objects. The editor did not send its placed instances."
+    });
+  }
+
+  if (savedInstances.length > 10000) {
+    return res.status(413).json({ error: "This level contains too many objects (maximum 10000)." });
+  }
+
+  const getObjectName = (item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return "";
+    const candidates = [item.object_name, item.object, item.obj, item.name];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+    }
+    return "";
+  };
+
+  const hasInvalidInstance = savedInstances.some((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return true;
+    const x = Number(item.x);
+    const y = Number(item.y);
+    return !getObjectName(item) || !Number.isFinite(x) || !Number.isFinite(y);
+  });
+
+  if (hasInvalidInstance) {
+    return res.status(422).json({
+      error: "Some saved objects are incomplete (missing object name or valid x/y coordinates)."
+    });
+  }
+
+  const hasPlayerPoint = savedInstances.some((item) =>
+    getObjectName(item).toLowerCase() === "pointplayer"
+  );
+
+  if (!hasPlayerPoint) {
+    const objectNames = [...new Set(savedInstances.map(getObjectName))].slice(0, 12);
+    console.warn("[levels] rejected level without PointPlayer", {
+      name: name.trim(),
+      instanceCount: savedInstances.length,
+      objectNames
+    });
+    return res.status(422).json({
+      error: "The level arrived with objects, but no PointPlayer start marker. Place the spawn marker in the level and publish again."
+    });
+  }
+
   const normalizedData = {
     ...parsedData,
-    instances: Array.isArray(parsedData.instances)
-      ? parsedData.instances
-      : Array.isArray(instances)
-        ? instances
-        : []
+    instances: savedInstances
   };
 
   const levels = readLevels();
@@ -259,9 +329,26 @@ app.post("/api/levels", (req, res) => {
     createdAt: new Date().toISOString(),
     data: normalizedData
   };
+
   levels.unshift(level);
   writeLevels(levels);
-  res.status(201).json({ ok: true, id: level.id, name: level.name });
+
+  const objectNames = [...new Set(savedInstances.map(getObjectName))].slice(0, 12);
+  console.log("[levels] saved", {
+    id: level.id,
+    name: level.name,
+    instanceCount: savedInstances.length,
+    hasPlayerPoint,
+    objectNames
+  });
+
+  res.status(201).json({
+    ok: true,
+    id: level.id,
+    name: level.name,
+    instanceCount: savedInstances.length,
+    hasPlayerPoint: true
+  });
 });
 
 app.listen(PORT, HOST, () => {
